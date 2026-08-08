@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>Recursive AI Loop Visualizer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a14;color:#c8c8d8;font-family:'SF Mono',Monaco,'Cascadia Code',monospace;overflow:hidden;touch-action:none}
+#app{width:100vw;height:100vh;position:relative}
+canvas{display:block;width:100%;height:100%}
+#ui{position:fixed;top:0;left:0;right:0;z-index:10;pointer-events:none}
+#tabs{display:flex;gap:4px;padding:8px 8px 0;justify-content:center;flex-wrap:wrap}
+#tabs button{pointer-events:auto;background:#1a1a2e;color:#7a8aaa;border:1px solid #2a2a4e;border-bottom:none;padding:6px 12px;border-radius:8px 8px 0 0;font-size:11px;cursor:pointer;font-family:inherit;transition:all .2s}
+#tabs button.active{background:#16213e;color:#00d4ff;border-color:#00d4ff;text-shadow:0 0 8px #00d4ff44}
+#hud{position:fixed;bottom:8px;left:8px;right:8px;display:flex;justify-content:space-between;align-items:flex-end;pointer-events:none;z-index:10}
+#stats{background:#1a1a2eee;padding:6px 10px;border-radius:6px;font-size:10px;line-height:1.6;pointer-events:auto;max-width:45vw}
+#log{background:#1a1a2eee;padding:6px 10px;border-radius:6px;font-size:10px;max-height:60px;overflow:hidden;pointer-events:auto;max-width:45vw;text-align:right}
+#controls{position:fixed;top:50px;right:8px;z-index:10;pointer-events:auto}
+#controls label{display:flex;align-items:center;gap:6px;font-size:10px;color:#7a8aaa;margin:4px 0}
+#controls input[type=range]{width:80px;accent-color:#00d4ff}
+#controls button{background:#16213e;color:#00d4ff;border:1px solid #00d4ff;padding:4px 10px;border-radius:4px;font-size:10px;cursor:pointer;font-family:inherit;margin:2px}
+</style>
+</head>
+<body>
+<div id="app"><canvas id="c"></canvas></div>
+<div id="ui">
+<div id="tabs">
+<button data-mode="0" class="active">⚙ 自改進程</button>
+<button data-mode="1">🌐 協作網路</button>
+<button data-mode="2">🎯 能力雷達</button>
+<button data-mode="3">📈 智慧爆炸</button>
+</div>
+</div>
+<div id="hud">
+<div id="stats"></div>
+<div id="log"></div>
+</div>
+<div id="controls">
+<label>迭代 <input type="range" id="iterSlider" min="1" max="50" value="1"></label>
+<button id="playBtn">▶ 播放</button>
+<button id="burstBtn">💥 爆炸</button>
+</div>
+<script>
+!function(){
+'use strict';
+const canvas=document.getElementById('c'),ctx=canvas.getContext('2d');
+const tabs=document.querySelectorAll('#tabs button');
+const statsEl=document.getElementById('stats');
+const logEl=document.getElementById('log');
+const iterSlider=document.getElementById('iterSlider');
+const playBtn=document.getElementById('playBtn');
+const burstBtn=document.getElementById('burstBtn');
+let W,H,dpr,mode=0,iteration=1,playing=false,bursting=false,burstT=0;
+let particles=[],particles2=[];
+let mouseX=-1,mouseY=-1;
+
+// Seeded PRNG (mulberry32)
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rng=mulberry32(237);
+function rngRange(a,b){return a+rng()*(b-a)}
+function rngInt(a,b){return Math.floor(rngRange(a,b+1))}
+function pick(arr){return arr[rngInt(0,arr.length-1)]}
+
+// Resize
+function resize(){
+dpr=window.devicePixelRatio||1;
+W=window.innerWidth;H=window.innerHeight;
+canvas.width=W*dpr;canvas.height=H*dpr;
+canvas.style.width=W+'px';canvas.style.height=H+'px';
+ctx.setTransform(dpr,0,0,dpr,0,0);
+initModeParticles();
+}
+window.addEventListener('resize',resize);
+
+// Mode names
+const modeNames=['⚙ 自進程序','🌐 協作網路','🎯 能力雷達','📈 智慧爆炸'];
+const modeColors=['#00d4ff','#ff6b6b','#ffd93d','#6bcb77'];
+
+// Tab switching
+tabs.forEach(t=>{t.addEventListener('click',()=>{
+tabs.forEach(b=>b.classList.remove('active'));
+t.classList.add('active');
+mode=parseInt(t.dataset.mode);
+addLog('切換模式: '+modeNames[mode]);
+initModeParticles();
+})});
+
+// Touch swipe
+let touchX=0,touchY=0;
+canvas.addEventListener('touchstart',e=>{touchX=e.touches[0].clientX;touchY=e.touches[0].clientY},{passive:true});
+canvas.addEventListener('touchend',e=>{
+const dx=e.changedTouches[0].clientX-touchX;
+const dy=e.changedTouches[0].clientY-touchY;
+if(Math.abs(dx)>60){mode=(mode+(dx>0?1:3))%4;tabs.forEach(b=>b.classList.remove('active'));tabs[mode].classList.add('active');addLog('切換模式: '+modeNames[mode]);initModeParticles();}
+},{passive:true});
+
+// Iteration slider
+iterSlider.addEventListener('input',()=>{iteration=parseInt(iterSlider.value);addLog('迭代: '+iteration);initModeParticles();});
+
+// Play
+playBtn.addEventListener('click',()=>{
+playing=!playing;
+playBtn.textContent=playing?'⏸ 暫停':'▶ 播放';
+if(playing){addLog('自動播放啟動');}
+});
+
+// Burst
+burstBtn.addEventListener('click',()=>{bursting=true;burstT=0;addLog('💥 智慧爆炸！');initModeParticles();});
+
+// Log
+let logLines=[];
+function addLog(msg){logLines.push(msg);if(logLines.length>5)logLines.shift();renderLog();}
+function renderLog(){logEl.innerHTML=logLines.map(l=>'<div>'+l+'</div>').join('');}
+
+// HUD stats
+function updateStats(){
+const iter=iteration;
+const capabilities=['推理','程式設計','規劃','驗證','工具使用'];
+const scores=capabilities.map((_,i)=>Math.min(100,Math.round((iter*2.5+rngRange(0,15))))) ;
+statsEl.innerHTML='<div style="color:#00d4ff;margin-bottom:2px">迭代 #'+iter+'</div>'+
+'<div style="color:#888">能力成長</div>'+
+capabilities.map((c,i)=>'<div><span style="color:'+modeColors[i%4]+'">'+c+':</span> '+scores[i]+'%</div>').join('')+'<div style="margin-top:3px;color:#555">agent: '+Math.min(100,Math.round(iter*1.8))+' 模型</div>';
+}
+
+// Particles
+class Particle{
+constructor(x,y,vx,vy,color,life,size){
+this.x=x;this.y=y;this.vx=vx;this.vy=vy;
+this.color=color;this.life=life;this.maxLife=life;
+this.size=size||2;this.trail=[];
+}
+update(dt){
+this.trail.push({x:this.x,y:this.y,a:1});
+if(this.trail.length>8)this.trail.shift();
+this.trail.forEach(t=>t.a*=.9);
+this.x+=this.vx*dt;this.y+=this.vy*dt;
+this.life-=dt;
+this.vx*=.99;this.vy*=.99;
+}
+draw(ctx){
+const alpha=Math.max(0,this.life/this.maxLife);
+// Trail
+this.trail.forEach((t,i)=>{
+ctx.globalAlpha=t.a*alpha*.3;
+ctx.fillStyle=this.color;
+ctx.beginPath();ctx.arc(t.x,t.y,this.size*.5,0,Math.PI*2);ctx.fill();
+});
+ctx.globalAlpha=alpha;
+ctx.fillStyle=this.color;
+ctx.shadowColor=this.color;ctx.shadowBlur=8;
+ctx.beginPath();ctx.arc(this.x,this.y,this.size*alpha,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.globalAlpha=1;
+}
+get dead(){return this.life<=0;}
+}
+
+function initModeParticles(){
+particles=[];
+if(mode===0){
+// Pipeline particles
+const stages=['研究','編碼','訓練','評估','新模型'];
+const colors=['#00d4ff','#ff6b6b','#ffd93d','#6bcb77','#c084fc'];
+for(let i=0;i<50;i++){
+const s=rngInt(0,4);
+const t=rng();
+particles.push({
+type:'pipeline',stage:s,t:t,
+color:colors[s],
+x:0,y:0,
+size:3,
+});
+}
+}else if(mode===2){
+// Radar particles
+const dims=['推理','程式設計','規劃','驗證','工具使用'];
+const dimsCount=dims.length;
+for(let i=0;i<30;i++){
+particles.push({
+type:'radar',
+angle:Math.PI*2/dims*i,
+radius:rngRange(.3,.7),
+color:modeColors[i%dimsCount],
+size:2+rngRange(0,3),
+phase:rngRange(0,Math.PI*2),
+});
+}
+}else if(mode===3){
+// Intelligence explosion particles
+for(let i=0;i<200;i++){
+const angle=rngRange(0,Math.PI*2);
+const speed=rngRange(10,100);
+particles.push({
+type:'explosion',
+x:W/2,y:H/2,
+vx:Math.cos(angle)*speed,
+vy:Math.sin(angle)*speed,
+color:pick(['#00d4ff','#ff6b6b','#ffd93d','#6bcb77','#c084fc','#f472b6']),
+life:rngRange(1,4),
+maxLife:4,
+size:rngRange(1,3),
+});
+}
+}
+}
+
+// Draw pipeline mode
+function drawPipeline(time){
+const stages=['研究','編碼','訓練','評估','新模型'];
+const colors=['#00d4ff','#ff6b6b','#ffd93d','#6bcb77','#c084fc'];
+const stageW=W/stages.length;
+const cy=H/2;
+// Draw connection arrows
+for(let i=0;i<stages.length;i++){
+const x1=(i+.5)*stageW;
+const x2=(i+1)*stageW;
+ctx.strokeStyle='#1a2a3a';ctx.lineWidth=2;
+ctx.beginPath();ctx.moveTo(x1,cy);ctx.lineTo(x2,cy);ctx.stroke();
+// Arrow head
+ctx.fillStyle='#1a2a3a';
+ctx.beginPath();ctx.moveTo(x2-8,cy-5);ctx.lineTo(x2,cy);ctx.lineTo(x2-8,cy+5);ctx.fill();
+}
+// Loop back arrow from last to first
+const startX=stageW*.5;const endX=stageW*4.5;
+ctx.strokeStyle='#00d4ff44';ctx.lineWidth=2;
+ctx.setLineDash([4,4]);
+ctx.beginPath();
+ctx.moveTo(endX,cy);
+ctx.lineTo(endX,cy+60);
+ctx.quadraticCurveTo(W/2,cy+120,startX,cy+60);
+ctx.stroke();
+ctx.setLineDash([]);
+// Arrow head for loop
+ctx.fillStyle='#00d4ff44';
+ctx.beginPath();
+ctx.moveTo(startX-6,cy+54);
+ctx.lineTo(startX,cy+60);
+ctx.lineTo(startX+6,cy+54);
+ctx.fill();
+// Stage boxes
+stages.forEach((s,i)=>{
+const x=i*stageW+stageW/2;
+// Glow
+ctx.shadowColor=colors[i];ctx.shadowBlur=20;
+ctx.fillStyle='#0d0d1aee';
+ctx.strokeStyle=colors[i];ctx.lineWidth=1.5;
+const bw=stageW*.7;
+roundRect(ctx,x-bw/2,cy-40,bw,80,8);
+ctx.fill();ctx.stroke();
+ctx.shadowBlur=0;
+// Label
+ctx.fillStyle=colors[i];ctx.font='bold 13px monospace';ctx.textAlign='center';
+ctx.fillText(s,x,cy-5);
+ctx.font='10px monospace';ctx.fillStyle='#555';
+ctx.fillText('迭代#'+iteration,x,cy+15);
+});
+// Flowing particles
+const speed=.3;
+particles.forEach(p=>{
+if(p.type!=='pipeline')return;
+const stagePos=(p.t+time*speed+p.stage*.2)%1;
+const sx=p.stage*stageW+stageW/2;
+const ex=(p.stage+1)*stageW+stageW/2;
+const px=sx+(ex-sx)*stagePos;
+const py=cy;
+ctx.globalAlpha=.8;
+ctx.fillStyle=p.color;
+ctx.shadowColor=p.color;ctx.shadowBlur=10;
+ctx.beginPath();ctx.arc(px,py,p.size,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.globalAlpha=1;
+});
+// Title
+ctx.fillStyle='#fff';ctx.font='bold 16px monospace';ctx.textAlign='center';
+ctx.fillText('遞迴自改進程',W/2,30);
+ctx.fillStyle='#555';ctx.font='11px monospace';
+ctx.fillText('AI 模型不斷建構更強的自身 — 第 '+iteration+' 代',W/2,50);
+}
+
+// Draw force-directed agent network
+let agents=[];
+function initAgents(){
+const agentNames=['Claude','GPT-5','Gemini','DeepSeek','Llama','Mistral','Qwen','GLM','Phi','Command-R'];
+const agentColors=['#00d4ff','#ff6b6b','#ffd93d','#6bcb77','#c084fc','#f472b6','#38bdf8','#fb923c','#a3e635','#f472b6'];
+agents=[];
+agentNames.forEach((name,i)=>{
+agents.push({
+name:name,
+x:W/2+rngRange(-200,200),
+y:H/2+rngRange(-150,150),
+vx:0,vy:0,
+radius:10+iteration*.3,
+color:agentColors[i],
+strength:Math.min(100,Math.round(iteration*2+rngRange(0,30))),
+});
+});
+}
+if(!agents.length)initAgents();
+
+function drawNetwork(time){
+if(!agents.length)initAgents();
+// Update forces
+const dt=.016;
+agents.forEach((a,ai)=>{
+// Repulsion from other agents
+agents.forEach((b,bi)=>{
+if(ai===bi)return;
+const dx=a.x-b.x;const dy=a.y-b.y;
+const dist=Math.sqrt(dx*dx+dy*dy)||1;
+const force=5000/(dist*dist);
+a.vx+=dx/dist*force*dt;
+a.vy+=dy/dist*force*dt;
+});
+// Pull toward center
+a.vx+=(W/2-a.x)*.001;
+a.vy+=(H/2-a.y)*.001;
+// Damping
+a.vx*=.95;a.vy*=.95;
+a.x+=a.vx;a.y+=a.vy;
+// Clamp
+a.x=Math.max(50,Math.min(W-50,a.x));
+a.y=Math.max(50,Math.min(H-50,a.y));
+});
+// Draw edges
+for(let i=0;i<agents.length;i++){
+for(let j=i+1;j<agents.length;j++){
+const a=agents[i],b=agents[j];
+const dx=a.x-b.x;const dy=a.y-b.y;
+const dist=Math.sqrt(dx*dx+dy*dy);
+if(dist<300){
+ctx.strokeStyle='#1a2a3a';ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+// Flowing particle on edge
+const pt=(time*.5+i*.1)%1;
+const px=a.x+(b.x-a.x)*pt;
+const py=a.y+(b.y-a.y)*pt;
+ctx.globalAlpha=.5;ctx.fillStyle=a.color;
+ctx.beginPath();ctx.arc(px,py,2,0,Math.PI*2);ctx.fill();
+ctx.globalAlpha=1;
+}
+}
+}
+// Draw agents
+agents.forEach(a=>{
+// Glow
+ctx.shadowColor=a.color;ctx.shadowBlur=20;
+ctx.fillStyle='#0d0d1aee';
+ctx.beginPath();ctx.arc(a.x,a.y,a.radius,0,Math.PI*2);ctx.fill();
+ctx.strokeStyle=a.color;ctx.lineWidth=2;
+ctx.beginPath();ctx.arc(a.x,a.y,a.radius,0,Math.PI*2);ctx.stroke();
+ctx.shadowBlur=0;
+// Label
+ctx.fillStyle='#fff';ctx.font='bold 11px monospace';ctx.textAlign='center';
+ctx.fillText(a.name,a.x,a.y-a.radius-8);
+ctx.font='9px monospace';ctx.fillStyle='#555';
+ctx.fillText('能力:'+a.strength+'%',a.x,a.y+a.radius+14);
+});
+// Title
+ctx.fillStyle='#fff';ctx.font='bold 16px monospace';ctx.textAlign='center';
+ctx.fillText('AI 協作網路',W/2,30);
+ctx.fillStyle='#555';ctx.font='11px monospace';
+ctx.fillText(Math.round(agents.length*iteration/10)+' 個 agent 協作中 — 第 '+iteration+' 代',W/2,50);
+}
+
+// Draw radar mode
+function drawRadar(time){
+const dims=['推理','程式設計','規劃','驗證','工具使用'];
+const dimsCount=dims.length;
+const cx=W/2;const cy=H/2;
+const maxR=Math.min(W,H)*.3;
+// Draw radar grid
+for(let ring=1;ring<=5;ring++){
+const r=maxR*ring/5;
+ctx.strokeStyle='#1a2a3a';ctx.lineWidth=1;
+ctx.beginPath();
+for(let i=0;i<=dimsCount;i++){
+const angle=Math.PI*2/dimsCount*i-Math.PI/2;
+const x=cx+Math.cos(angle)*r;
+const y=cy+Math.sin(angle)*r;
+if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+}
+ctx.closePath();ctx.stroke();
+ctx.fillStyle='#111';ctx.font='9px monospace';ctx.textAlign='center';
+ctx.fillText((ring*20)+'%',cx,cy-r+10);
+}
+// Draw data polygon(s)
+const models=[
+{color:'#00d4ff',name:'迭代#'+Math.max(1,iteration-10)},
+{color:'#ff6b6b',name:'迭代#'+Math.max(1,iteration-5)},
+{color:'#ffd93d',name:'迭代#'+iteration},
+];
+models.forEach((m,mi)=>{
+const it=Math.max(1,iteration-mi*5);
+const scores=dims.map((_,i)=>Math.min(95,Math.round((it*2.5+rngRange(i*10,15+i*5)))/100));
+ctx.fillStyle=m.color+'22';ctx.strokeStyle=m.color;ctx.lineWidth=1.5;
+ctx.beginPath();
+scores.forEach((s,i)=>{
+const angle=Math.PI*2/dimsCount*i-Math.PI/2;
+const x=cx+Math.cos(angle)*maxR*s;
+const y=cy+Math.sin(angle)*maxR*s;
+if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+});
+ctx.closePath();ctx.fill();ctx.stroke();
+// Points
+scores.forEach((s,i)=>{
+const angle=Math.PI*2/dimsCount*i-Math.PI/2;
+const x=cx+Math.cos(angle)*maxR*s;
+const y=cy+Math.sin(angle)*maxR*s;
+ctx.fillStyle=m.color;ctx.shadowColor=m.color;ctx.shadowBlur=8;
+ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+});
+});
+// Labels
+dims.forEach((d,i)=>{
+const angle=Math.PI*2/dimsCount*i-Math.PI/2;
+const lx=cx+Math.cos(angle)*(maxR+25);
+const ly=cy+Math.sin(angle)*(maxR+25);
+ctx.fillStyle='#aaa';ctx.font='11px monospace';ctx.textAlign='center';
+ctx.fillText(d,lx,ly);
+});
+// Legend
+models.forEach((m,i)=>{
+const ly=60+i*20;
+ctx.fillStyle=m.color;
+ctx.fillRect(W-120,ly,10,10);
+ctx.fillStyle='#aaa';ctx.font='10px monospace';ctx.textAlign='left';
+ctx.fillText(m.name,W-105,ly+9);
+});
+// Title
+ctx.fillStyle='#fff';ctx.font='bold 16px monospace';ctx.textAlign='center';
+ctx.fillText('能力成長雷達',W/2,30);
+ctx.fillStyle='#555';ctx.font='11px monospace';
+ctx.fillText('比較不同迭代週期的能力變化',W/2,50);
+}
+
+// Draw intelligence acceleration mode
+let explosionParticles=[];
+function drawAcceleration(time){
+const cx=W/2;const cy=H/2;
+const maxR=Math.min(W,H)*.35;
+// Background grid
+ctx.strokeStyle='#0a1520';ctx.lineWidth=.5;
+for(let x=0;x<W;x+=40){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+for(let y=0;y<H;y+=40){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+// Exponential curve
+const curveY=cy+maxR*.4;
+ctx.strokeStyle='#00d4ff66';ctx.lineWidth=2;ctx.setLineDash([5,5]);
+ctx.beginPath();ctx.moveTo(50,curveY);ctx.lineTo(W-50,curveY);ctx.stroke();
+ctx.setLineDash([]);
+ctx.fillStyle='#555';ctx.font='10px monospace';ctx.textAlign='center';
+ctx.fillText('智慧爆炸臨界線',W/2,curveY-8);
+// Draw curve: x from 2023 to 2030, y = exp growth
+const years=[2023,2024,2025,2026,2027,2028,2029,2030];
+const growth=[.1,.2,.4,.7,1.2,2.5,5,12];
+const curveX0=80;const curveX1=W-80;const curveY0=cy+maxR*.8;const curveY1=cy-maxR*.2;
+ctx.strokeStyle='#00d4ff';ctx.lineWidth=3;ctx.shadowColor='#00d4ff';ctx.shadowBlur=15;
+ctx.beginPath();
+years.forEach((_,i)=>{
+const t=i/(years.length-1);
+const px=curveX0+t*(curveX1-curveX0);
+const gy=Math.log(growth[i]+1)/Math.log(13);
+const py=curveY1+gy*(curveY0-curveY1);
+if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);
+});
+ctx.stroke();
+ctx.shadowBlur=0;
+// Data points on curve
+years.forEach((year,i)=>{
+const t=i/(years.length-1);
+const px=curveX0+t*(curveX1-curveX0);
+const gy=Math.log(growth[i]+1)/Math.log(13);
+const py=curveY1+gy*(curveY0-curveY1);
+const isExplosion=growth[i]>1;
+ctx.fillStyle=isExplosion?'#ff6b6b':'#00d4ff';
+ctx.shadowColor=ctx.fillStyle;ctx.shadowBlur=10;
+ctx.beginPath();ctx.arc(px,py,isExplosion?6:4,0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+// Label
+ctx.fillStyle='#aaa';ctx.font='9px monospace';ctx.textAlign='center';
+ctx.fillText(year,px,py-(isExplosion?15:15));
+ctx.fillText(growth[i].toFixed(1)+'x',px,py+16);
+});
+// Explosion particles
+if(bursting){
+burstT+=.016;
+explosionParticles=particles.filter(p=>p.type==='explosion');
+explosionParticles.forEach(p=>{
+p.x+=p.vx*.016;p.y+=p.vy*.016;
+p.life-=.016;
+if(p.life>0){
+ctx.globalAlpha=Math.max(0,p.life/4);
+ctx.fillStyle=p.color;
+ctx.shadowColor=p.color;ctx.shadowBlur=15;
+ctx.beginPath();ctx.arc(p.x,p.y,p.size*(1-burstT*.1),0,Math.PI*2);ctx.fill();
+ctx.shadowBlur=0;
+ctx.globalAlpha=1;
+}
+});
+if(burstT>3)bursting=false;
+}
+// Timeline labels
+ctx.fillStyle='#555';ctx.font='10px monospace';ctx.textAlign='center';
+ctx.fillText('2023',curveX0,curveY0+30);
+ctx.fillText('2030',curveX1,curveY0+30);
+// Title
+ctx.fillStyle='#fff';ctx.font='bold 16px monospace';ctx.textAlign='center';
+ctx.fillText('智慧爆炸曲線',W/2,30);
+ctx.fillStyle='#555';ctx.font='11px monospace';
+ctx.fillText('AI 能力呈指數增長 — 跨臨界線後加速飆升',W/2,50);
+}
+
+// Animation loop
+let lastTime=0;
+function animate(ts){
+const dt=(ts-lastTime)/1000;lastTime=ts;
+ctx.clearRect(0,0,W,H);
+// Background gradient
+const grad=ctx.createRadialGradient(W/2,H/2,0,W/2,H/2,Math.max(W,H)*.7);
+grad.addColorStop(0,'#0d0d1a');grad.addColorStop(1,'#060610');
+ctx.fillStyle=grad;ctx.fillRect(0,0,W,H);
+switch(mode){
+case 0:drawPipeline(ts/1000);break;
+case 1:drawNetwork(ts/1000);break;
+case 2:drawRadar(ts/1000);break;
+case 3:drawAcceleration(ts/1000);break;
+}
+updateStats();
+// Auto-play increment
+if(playing&&Math.random()<.002){
+iteration=Math.min(50,iteration+1);
+iterSlider.value=iteration;
+addLog('自動迭代 → #'+iteration);
+initModeParticles();
+}
+requestAnimationFrame(animate);
+}
+
+// Mouse tracking for hover effects
+canvas.addEventListener('mousemove',e=>{mouseX=e.clientX;mouseY=e.clientY;});
+canvas.addEventListener('mouseleave',()=>{mouseX=-1;mouseY=-1;});
+
+// Init
+resize();
+addLog('Recursive AI Loop Visualizer 就緒');
+addLog('主題: AI 遞迴自改進程 (HN #1)');
+requestAnimationFrame(animate);
+}();
+</script>
+</body>
+</html>
